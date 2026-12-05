@@ -192,6 +192,7 @@ void Init()
     FixObjectiveTextNewLineAppend();
     FixAfterRaceFinishPos();
     DamageFromExplosion();
+    WreckingMissileLethalDamageFix();
     ColoredCarsOnRadar();
     AirTimeLogic();
     FixCrash_TrackEditorHiddenTileSelect();

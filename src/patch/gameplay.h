@@ -731,6 +731,43 @@ void DamageFromExplosion()
     injector::MakeJMP(0x5C05C0, a_DamageFromExplosion, true);
 }
 
+void __declspec(naked) a_WreckingMissileLethalDamageFix()
+{
+    __asm
+    {
+        push eax
+        mov eax, dword ptr ds: [0x78D5F0]
+        test eax, eax
+        jz use_native_reason
+        cmp byte ptr[eax], 0 
+        jne use_native_reason
+        cmp byte ptr[esp + 0xF4], 1
+        jne use_native_reason
+
+        pop eax
+        mov edx, 2 
+        jmp call_native_health_setter
+
+    use_native_reason:
+        pop eax
+        xor edx, edx 
+
+    call_native_health_setter:
+        push ebx
+        mov ebx, 0x441310
+        push dword ptr[esp + 0xC0]
+        call ebx
+        pop ebx
+        push 0x4421DB
+        retn
+    }
+}
+
+void WreckingMissileLethalDamageFix()
+{
+    injector::MakeJMP(0x4421CD, a_WreckingMissileLethalDamageFix, true);
+}
+
 struct RandomNumPlatesLastChoice
 {
     std::size_t index = 0;
