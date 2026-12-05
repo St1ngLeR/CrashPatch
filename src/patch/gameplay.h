@@ -739,23 +739,23 @@ void __declspec(naked) a_WreckingMissileLethalDamageFix()
         mov eax, dword ptr ds: [0x78D5F0]
         test eax, eax
         jz use_native_reason
-        cmp byte ptr[eax], 0 
+        cmp byte ptr [eax], 0
         jne use_native_reason
-        cmp byte ptr[esp + 0xF4], 1
+        cmp byte ptr [esp + 0xF4], 1
         jne use_native_reason
 
         pop eax
-        mov edx, 2 
+        mov edx, 2
         jmp call_native_health_setter
 
     use_native_reason:
         pop eax
-        xor edx, edx 
+        xor edx, edx
 
     call_native_health_setter:
         push ebx
         mov ebx, 0x441310
-        push dword ptr[esp + 0xC0]
+        push dword ptr [esp + 0xC0]
         call ebx
         pop ebx
         push 0x4421DB
@@ -763,9 +763,65 @@ void __declspec(naked) a_WreckingMissileLethalDamageFix()
     }
 }
 
+void __declspec(naked) a_WreckingMissileKillerAttributionFix()
+{
+    __asm
+    {
+        cmp byte ptr [esp + 0x94], 1
+        jne use_native_type_check
+        mov eax, dword ptr ds: [0x78D5F0]
+        test eax, eax
+        jz use_native_type_check
+        cmp byte ptr [eax], 0
+        jne use_native_type_check
+        test esi, esi
+        jz use_native_type_check
+
+        mov edx, 0x6B58AA
+        mov eax, esi
+        call sub_5FBA90
+        test al, al
+        jz use_native_type_check
+
+        mov eax, dword ptr [esi + 0x4824]
+        test eax, eax
+        jz use_native_type_check
+        call sub_451CC0
+        mov word ptr [esp + 0x96], ax
+        jmp continue_death_event
+
+    use_native_type_check:
+        mov edx, 0x6AF5B2
+        mov eax, esi
+        call sub_5FBA90
+        test al, al
+        jz skip
+        mov eax, esi
+        call sub_451CC0
+        mov word ptr [esp + 0x96], ax
+
+    continue_death_event:
+        push 0x442211
+        retn
+
+    skip:
+        push 0x442207
+        retn
+
+    sub_5FBA90:
+        push 0x5FBA90
+        retn
+
+    sub_451CC0:
+        push 0x451CC0
+        retn
+    }
+}
+
 void WreckingMissileLethalDamageFix()
 {
     injector::MakeJMP(0x4421CD, a_WreckingMissileLethalDamageFix, true);
+    injector::MakeJMP(0x44234E, a_WreckingMissileKillerAttributionFix, true);
 }
 
 struct RandomNumPlatesLastChoice
