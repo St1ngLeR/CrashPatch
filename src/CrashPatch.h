@@ -1,4 +1,5 @@
-﻿#include <chrono>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -9,6 +10,8 @@
 #include <dbghelp.h>
 #pragma comment(lib, "dbghelp.lib")
 
+#include <dinput.h>
+
 #include "injector/injector.hpp"
 
 #include "cdmain.h"
@@ -17,7 +20,9 @@
 #include "patch/mp.h"
 #include "patch/testdrive.h"
 #include "patch/intrface.h"
+#include "patch/textedit.h"
 #include "patch/gameplay.h"
+#include "patch/gammaramp.h"
 
 using namespace std::chrono_literals;
 
@@ -190,6 +195,7 @@ void Init()
     ColoredCarsOnRadar();
     AirTimeLogic();
     FixCrash_TrackEditorHiddenTileSelect();
+    TrackEditorCheckpointIndexFix();
     DisableHeightDependentCarRespawn();
     DisableRpmtexDependency();
     SkipEventLoading();
@@ -198,6 +204,8 @@ void Init()
     ExtendAISetupsLimit();
     SetupEventTimeSettings();
     FixMenuAmb();
+    SkyboxBottomFaceFix();
+    SoundSlotsFix();
     CustomizableGarageAmb();
     SecretBonusCash();
     TypoFix_WreckPerfectWin();
@@ -208,6 +216,7 @@ void Init()
     SwitchToSpectator();
     DisableCarHorn();
     InputBoxCursorFix();
+    InputBoxTextEdit();
     LookBackCamFix();
     SmoothedLoadingBar();
     AllCarsInMP();
@@ -253,6 +262,7 @@ void Init()
         NoDamage();
         MPFinishScreen();
         FixTaskbar();
+        MaintainGammaRamp();
 
         // Sleep to reduce CPU usage. Original was 1ms; increased to 10ms.
         // Adjust based on required responsiveness.

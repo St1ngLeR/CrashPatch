@@ -1,20 +1,39 @@
-﻿/* Gameplay patches */
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+// The diagnostic log is stored next to CrashPatch.asi when possible.
+extern HMODULE g_hModule;
+
+/* Gameplay patches */
 
 float vehicleblast_timer;
 
 bool AftBurParams_init;
 
-std::filesystem::path aftbur_fullpath;
+std::string aftbur_fullpath;
 
 double expldam = -300000000;
 
+// Keep the default plate names at index zero: this is the original game policy
+// used by multiplayer and non-race loading/menu states. Additional entries are
+// discovered once through Crashday's native directory-enumeration functions.
 std::vector<std::string> numplates_l = { "l_def.tga" };
 std::vector<std::string> numplates_s = { "s_def.tga" };
 std::vector<std::string> numplates_u = { "u_def.tga" };
+bool RandomNumPlates_init = false;
 
-int numplate_index;
+// Mirrors the original function: -1 means choose randomly on every call, 0
+// means use the stock *_def.tga entry. Updated after applying the current tick.
+static int numplate_index = -1;
+static DWORD g_RandomNumPlatesApplyCount = 0;
+static DWORD g_RandomNumPlatesLastScanLogTick = 0;
+static DWORD g_RandomNumPlatesLastApplyLogTick = 0;
 
-bool RandomNumPlates_init;
 
 const char* oileffect_key = "OILWARNING";
 const char* oileffect_section = "gametext/hud.txt";
@@ -35,7 +54,6 @@ const char* nodamage_value = "-1";
 
 bool NoDamage_init;
 
-std::string numplates_dir = "\\textures\\numplate\\";
 
 void __declspec(naked) a_VehicleBlastBomb()
 {
@@ -713,74 +731,393 @@ void DamageFromExplosion()
     injector::MakeJMP(0x5C05C0, a_DamageFromExplosion, true);
 }
 
+struct RandomNumPlatesLastChoice
+{
+    std::size_t index = 0;
+    bool valid = false;
+};
+
+static std::mt19937& RandomNumPlates_Generator()
+{
+    static std::mt19937 generator([]()
+    {
+        LARGE_INTEGER counter = {};
+        QueryPerformanceCounter(&counter);
+        const unsigned int low = static_cast<unsigned int>(counter.QuadPart);
+        const unsigned int high = static_cast<unsigned int>(counter.QuadPart >> 32);
+        std::seed_seq seed{
+            low, high,
+            static_cast<unsigned int>(GetTickCount()),
+            static_cast<unsigned int>(GetCurrentProcessId()),
+            static_cast<unsigned int>(GetCurrentThreadId()),
+            static_cast<unsigned int>(reinterpret_cast<ULONG_PTR>(&counter))
+        };
+        return std::mt19937(seed);
+    }());
+    return generator;
+}
+
+static std::string RandomNumPlates_ToLower(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(),
+        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return value;
+}
+
+static void RandomNumPlates_AddUnique(
+    std::vector<std::string>& files,
+    const std::string& relativeTgaPath)
+{
+    const std::string key = RandomNumPlates_ToLower(relativeTgaPath);
+    for (const std::string& current : files)
+    {
+        if (RandomNumPlates_ToLower(current) == key)
+            return;
+    }
+    files.push_back(relativeTgaPath);
+}
+
+struct alignas(4) RandomNumPlatesGameFindState
+{
+    BYTE data[0x120]{};
+
+    BYTE Attributes() const { return data[0x15]; }
+    const char* FileName() const
+    {
+        return reinterpret_cast<const char*>(data + 0x1E);
+    }
+};
+
+static DWORD RandomNumPlates_GameFindFirst(
+    const char* pattern,
+    RandomNumPlatesGameFindState* state,
+    DWORD filterFlags)
+{
+    DWORD result = -1;
+    __asm
+    {
+        push ebx
+        mov eax, pattern
+        mov ebx, state
+        mov edx, filterFlags
+        call randomNumPlates_call_find_first
+        mov result, eax
+        pop ebx
+        jmp randomNumPlates_find_first_done
+
+    randomNumPlates_call_find_first:
+        push 0x696240
+        ret
+
+    randomNumPlates_find_first_done:
+    }
+    return result;
+}
+
+static DWORD RandomNumPlates_GameFindNext(RandomNumPlatesGameFindState* state)
+{
+    DWORD result = -1;
+    __asm
+    {
+        mov eax, state
+        call randomNumPlates_call_find_next
+        mov result, eax
+        jmp randomNumPlates_find_next_done
+
+    randomNumPlates_call_find_next:
+        push 0x6962C8
+        ret
+
+    randomNumPlates_find_next_done:
+    }
+    return result;
+}
+
+static void RandomNumPlates_GameFindClose(RandomNumPlatesGameFindState* state)
+{
+    __asm
+    {
+        mov eax, state
+        call randomNumPlates_call_find_close
+        jmp randomNumPlates_find_close_done
+
+    randomNumPlates_call_find_close:
+        push 0x696338
+        ret
+
+    randomNumPlates_find_close_done:
+    }
+}
+
+static std::string RandomNumPlates_JoinGamePath(
+    const std::string& directory,
+    const std::string& child)
+{
+    if (directory.empty())
+        return child;
+
+    std::string result = directory;
+    if (result.back() != '\\' && result.back() != '/')
+        result.push_back('\\');
+
+    std::size_t first = 0;
+    while (first < child.size() &&
+        (child[first] == '\\' || child[first] == '/'))
+    {
+        ++first;
+    }
+    result.append(child, first, std::string::npos);
+    return result;
+}
+
+static std::string RandomNumPlates_ToGameRelativePath(
+    const std::string& parent,
+    const std::string& name)
+{
+    if (parent.empty())
+        return name;
+    return parent + "\\" + name;
+}
+
+static bool RandomNumPlates_ScanGameDirectory()
+{
+    const std::string gameDirectory = CDDir();
+    if (gameDirectory.empty())
+        return false;
+
+    const std::string plateRoot = RandomNumPlates_JoinGamePath(
+        RandomNumPlates_JoinGamePath(gameDirectory, "TEXTURES"), "numplate");
+
+    struct DirectoryWork
+    {
+        std::string absolutePath;
+        std::string relativePath;
+        unsigned int depth = 0;
+    };
+
+    std::vector<DirectoryWork> pending;
+    pending.push_back({ plateRoot, std::string(), 0 });
+
+    constexpr DWORD kIncludeDirectoriesFilter = 0x36;
+    constexpr unsigned int kMaxDepth = 24;
+    constexpr std::size_t kMaxDirectories = 8192;
+    constexpr std::size_t kMaxEntries = 100000;
+
+    std::size_t scanned = 0;
+    std::size_t accepted = 0;
+    std::size_t directoriesOpened = 0;
+    bool rootSearchSucceeded = false;
+
+    for (std::size_t workIndex = 0;
+        workIndex < pending.size() && workIndex < kMaxDirectories &&
+        scanned <= kMaxEntries;
+        ++workIndex)
+    {
+        const DirectoryWork directory = pending[workIndex];
+        const std::string searchPattern = RandomNumPlates_JoinGamePath(
+            directory.absolutePath, "*.*");
+
+        RandomNumPlatesGameFindState state{};
+        const DWORD findFirstResult = RandomNumPlates_GameFindFirst(
+            searchPattern.c_str(), &state, kIncludeDirectoriesFilter);
+
+        if (findFirstResult != 0)
+        {
+            if (directory.depth == 0 && findFirstResult == 3u)
+                return false;
+            if (directory.depth == 0 && findFirstResult == 2u)
+                rootSearchSucceeded = true;
+            continue;
+        }
+
+        if (directory.depth == 0)
+            rootSearchSucceeded = true;
+        ++directoriesOpened;
+
+        struct FindCloseGuard
+        {
+            RandomNumPlatesGameFindState* state;
+            ~FindCloseGuard()
+            {
+                if (state)
+                    RandomNumPlates_GameFindClose(state);
+            }
+        } closeGuard{ &state };
+
+        do
+        {
+            const char* rawName = state.FileName();
+            if (!rawName || rawName[0] == '\0')
+                continue;
+
+            const std::string name(rawName);
+            if (name == "." || name == "..")
+                continue;
+
+            ++scanned;
+            if (scanned > kMaxEntries)
+                break;
+
+            const BYTE attributes = state.Attributes();
+            const bool isDirectory = (attributes & 0x10u) != 0;
+            const std::string absoluteChild = RandomNumPlates_JoinGamePath(
+                directory.absolutePath, name);
+            const std::string relativeChild = RandomNumPlates_ToGameRelativePath(
+                directory.relativePath, name);
+
+            if (isDirectory)
+            {
+                if (directory.depth < kMaxDepth &&
+                    pending.size() < kMaxDirectories)
+                {
+                    pending.push_back({
+                        absoluteChild,
+                        relativeChild,
+                        directory.depth + 1
+                    });
+                }
+                continue;
+            }
+
+            const std::size_t dot = name.find_last_of('.');
+            if (dot == std::string::npos)
+                continue;
+
+            const std::string extension = RandomNumPlates_ToLower(
+                name.substr(dot));
+            if (extension != ".tga" && extension != ".dds")
+                continue;
+
+            const std::string stem = RandomNumPlates_ToLower(
+                name.substr(0, dot));
+            std::vector<std::string>* target = nullptr;
+            if (stem.rfind("l_", 0) == 0)
+                target = &numplates_l;
+            else if (stem.rfind("s_", 0) == 0)
+                target = &numplates_s;
+            else if (stem.rfind("u_", 0) == 0)
+                target = &numplates_u;
+
+            if (!target)
+                continue;
+
+            std::string relativeTgaPath = relativeChild;
+            const std::size_t relativeDot = relativeTgaPath.find_last_of('.');
+            if (relativeDot == std::string::npos)
+                continue;
+            relativeTgaPath.replace(relativeDot, std::string::npos, ".tga");
+            RandomNumPlates_AddUnique(*target, relativeTgaPath);
+            ++accepted;
+        }
+        while (scanned <= kMaxEntries &&
+            RandomNumPlates_GameFindNext(&state) == 0);
+    }
+
+    if (!rootSearchSucceeded)
+        return false;
+
+    return true;
+}
+
+static std::size_t RandomNumPlates_SelectIndex(
+    const std::vector<std::string>& files,
+    int requestedIndex,
+    RandomNumPlatesLastChoice& lastChoice)
+{
+    if (files.empty())
+        return 0;
+
+    if (requestedIndex >= 0)
+    {
+        lastChoice.valid = false;
+        return (std::min)(static_cast<std::size_t>(requestedIndex), files.size() - 1);
+    }
+
+    if (files.size() <= 1)
+    {
+        lastChoice.valid = false;
+        return 0;
+    }
+
+    std::mt19937& generator = RandomNumPlates_Generator();
+    std::size_t selected = 0;
+    if (!lastChoice.valid || lastChoice.index >= files.size())
+    {
+        std::uniform_int_distribution<std::size_t> distribution(0, files.size() - 1);
+        selected = distribution(generator);
+    }
+    else
+    {
+        std::uniform_int_distribution<std::size_t> distribution(0, files.size() - 2);
+        selected = distribution(generator);
+        if (selected >= lastChoice.index)
+            ++selected;
+    }
+
+    lastChoice.index = selected;
+    lastChoice.valid = true;
+    return selected;
+}
+
+static bool RandomNumPlates_WritePointer(
+    const std::vector<std::string>& files,
+    DWORD operandAddress,
+    int requestedIndex,
+    RandomNumPlatesLastChoice& lastChoice,
+    std::size_t& selectedIndex,
+    DWORD& previousPointer,
+    DWORD& newPointer)
+{
+    if (files.empty())
+        return false;
+
+    selectedIndex = RandomNumPlates_SelectIndex(files, requestedIndex, lastChoice);
+    const std::string& selectedPath = files[selectedIndex];
+    const DWORD pointerValue = static_cast<DWORD>(
+        reinterpret_cast<ULONG_PTR>(selectedPath.c_str()));
+    if (!pointerValue)
+        return false;
+
+    previousPointer = injector::ReadMemory<DWORD>(operandAddress, true);
+    newPointer = pointerValue;
+    if (previousPointer == pointerValue)
+        return true;
+
+    injector::WriteMemory<DWORD>(operandAddress, pointerValue, true);
+    return injector::ReadMemory<DWORD>(operandAddress, true) == pointerValue;
+}
+
 void RandomNumPlates()
 {
-    if (injector::ReadMemory<BYTE>(0x796330, true) == 4) /*if (*(BYTE*)0x7CF704 == 1)*/
+    if (injector::ReadMemory<BYTE>(0x796330, true) != 4)
+        return;
+
+    if (!RandomNumPlates_init)
     {
-        if (!CDDir().empty())
-        {
-            if (RandomNumPlates_init == false)
-            {
-                if (std::filesystem::exists(CDDir() + numplates_dir))
-                {
-                    for (const auto& entry : std::filesystem::recursive_directory_iterator(CDDir() + numplates_dir))
-                    {
-                        if (entry.is_regular_file())
-                        {
-                            std::filesystem::path relative = std::filesystem::relative(entry.path(), CDDir() + numplates_dir);
-                            std::string filename = relative.filename().stem().string();
-                            std::string extension = relative.extension().string();
-                            std::string result = relative.replace_extension(".tga").string();
-
-                            if ((extension == ".tga") || (extension == ".dds"))
-                            {
-                                if (filename.rfind("l_", 0) == 0)
-                                {
-                                    numplates_l.push_back(result);
-                                }
-                                else if (filename.rfind("s_", 0) == 0)
-                                {
-                                    numplates_s.push_back(result);
-                                }
-                                else if (filename.rfind("u_", 0) == 0)
-                                {
-                                    numplates_u.push_back(result);
-                                }
-                            }
-                        }
-                    }
-                }
-                RandomNumPlates_init = true;
-            }
-        }
-
-        std::mt19937 gen(rd());
-
-        auto SetRandomNumPlate = [&gen](const std::vector<std::string>& vec, DWORD addr, int index = -1)
-            {
-                if (!vec.empty()) {
-                    std::uniform_int_distribution<> dist(0, vec.size() - 1);
-                    if (index == -1)
-                    {
-                        index = dist(gen);
-                    }
-                    injector::WriteMemory(addr, (vec[index].data()), true);
-                }
-            };
-
-        SetRandomNumPlate(numplates_l, 0x5D65A7, numplate_index);
-        SetRandomNumPlate(numplates_s, 0x5D6584, numplate_index);
-        SetRandomNumPlate(numplates_u, 0x5D65B3, numplate_index);
-
-        if (CDNetwork() || (GetLoadingState() >= 110 && !CDRace()))
-        {
-            numplate_index = 0;
-        }
-        else
-        {
-            numplate_index = -1;
-        }
+        RandomNumPlates_ScanGameDirectory();
+        RandomNumPlates_init = true;
     }
+
+    const int selectionIndex = numplate_index;
+
+    static RandomNumPlatesLastChoice lastL;
+    static RandomNumPlatesLastChoice lastS;
+    static RandomNumPlatesLastChoice lastU;
+
+    std::size_t indexL = 0, indexS = 0, indexU = 0;
+    DWORD oldL = 0, oldS = 0, oldU = 0;
+    DWORD newL = 0, newS = 0, newU = 0;
+
+    const bool okL = RandomNumPlates_WritePointer(
+        numplates_l, 0x5D65A7, selectionIndex, lastL, indexL, oldL, newL);
+    const bool okS = RandomNumPlates_WritePointer(
+        numplates_s, 0x5D6584, selectionIndex, lastS, indexS, oldS, newS);
+    const bool okU = RandomNumPlates_WritePointer(
+        numplates_u, 0x5D65B3, selectionIndex, lastU, indexU, oldU, newU);
+
+    const bool useDefaultFiles =
+        CDNetwork() || (GetLoadingState() >= 110 && !CDRace());
+    numplate_index = useDefaultFiles ? 0 : -1;
 }
 
 void OilEffect()
@@ -898,38 +1235,6 @@ void DisableHeightDependentCarRespawn()
 {
     //injector::MakeNOP(0x4D7848, 2, true); // disable height limit
     injector::WriteMemory(0x6C246E, -100.f, true);
-}
-
-void CarPhysicsIdleFix()    // TODO
-{
-    if (CDRace())
-    {
-        LOOP_PLAYERS
-        {
-            bool CarPhysicsIdleFix_init;
-            float old_car_timer;
-
-            if (GetCarEngineParam<float>(CDCarEngine::CurRPM1, player - 1) == GetPlayerParam<float>(CDPlayer::MinRPM, player - 1))
-            {
-                if (GetPlayerParam<float>(CDPlayer::CarTimer, player - 1) >= old_car_timer + 0.5f)
-                {
-                    if (CarPhysicsIdleFix_init == false)
-                    {
-                        SetPlayerParam<BYTE>(CDPlayer::PhysicsHandler, 1, player - 1);
-                        if (GetPlayerParam<BYTE>(CDPlayer::PhysicsHandler, player - 1) == 1)
-                        {
-                            CarPhysicsIdleFix_init = true;
-                        }
-                    }
-                }
-            }
-            else
-            {
-                old_car_timer = GetPlayerParam<float>(CDPlayer::CarTimer, player - 1);
-                CarPhysicsIdleFix_init = false;
-            }
-        }
-    }
 }
 
 void FixDriverModels()
@@ -1227,10 +1532,7 @@ void __declspec(naked) SetupEventTimeSettings_MainFunc()
         mov ebx, [esp + 0x520]
         jmp start_loop
 
-
     end_loop:
-        //call FreeCurAmbMemory
-
         mov ebx, -1
 		mov edx, dword ptr [DefaultAmb_ID]
 		lea eax, [esp+0x530]
@@ -1544,37 +1846,6 @@ void MissileCapacity()
     injector::MakeJMP(0x464935, a_MissileCapacity2);
 }
 
-const char* hiddenopps_var = "hiddenopps";
-
-int numplayers;
-int numplayers_new;
-
-void HiddenOpps()
-{
-    numplayers = injector::ReadMemory<BYTE>(CDRaceInfo() + 0x7C, true) + 1;
-
-    if (!IsReplayOnly())
-    {
-        if (GetEventType() < (BYTE)CDEventType::testdrive_default)
-        {
-            if (GetRaceTimer() > 10)
-            {
-                auto event_info = ParseEventInfo(GetString(injector::ReadMemory<void*>(0x7A8800)));
-                int hiddenopps_option = GetIntEventParam(event_info, hiddenopps_var);
-
-                numplayers_new = numplayers - hiddenopps_option;
-
-                if (numplayers_new < 1)
-                {
-                    numplayers_new = 1;
-                }
-
-                injector::WriteMemory<BYTE>(0x78CEDC, numplayers_new, true);
-            }
-        }
-    }
-}
-
 void FixCrash_MissileAmmo()
 {
     injector::WriteMemory<short>(0x4497F8, 0x0AEB, true);
@@ -1847,7 +2118,7 @@ void __declspec(naked) a_SpectatorCheck2()
 {
     __asm
     {
-        cmp byte ptr ds : [0x78CEDC] , 1
+        cmp byte ptr ds: [0x78CEDC], 1
         je loc_64FD3B
         jmp loc_64FD00
 

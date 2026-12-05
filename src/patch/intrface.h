@@ -956,3 +956,141 @@ void CareerProgressPercentFix()
     injector::MakeJMP(0x5121B0, a_CareerProgressPercentFix, true);
     injector::WriteMemory<BYTE>(0x512208, 0x72, true);
 }
+
+static void __cdecl TrackEditorCheckpointResetStartRowAfterClear(DWORD callSite)
+{
+    DWORD holder = 0;
+    DWORD object = 0;
+    BYTE before = 0;
+    BYTE after = 0;
+    DWORD fault = 0;
+
+    holder = *reinterpret_cast<volatile DWORD*>(0x0078D68C);
+    if (holder)
+    {
+        object = *reinterpret_cast<volatile DWORD*>(holder);
+        if (object)
+        {
+            volatile BYTE* startCheckpointFlag =
+                reinterpret_cast<volatile BYTE*>(static_cast<ULONG_PTR>(object) + 0x141);
+            before = *startCheckpointFlag;
+
+            __asm
+            {
+                mov eax, object
+                xor edx, edx
+                mov ecx, 0x4F55F0
+                call ecx
+            }
+
+            after = *startCheckpointFlag;
+        }
+    }
+}
+
+static void __cdecl TrackEditorCheckpointResetAddOrdinalOnClear(DWORD callSite)
+{
+    DWORD listWidget = 0;
+    WORD before = 0xFFFF;
+    WORD after = 0xFFFF;
+    DWORD fault = 0;
+
+    listWidget = *reinterpret_cast<volatile DWORD*>(0x0078D68C);
+    if (listWidget)
+    {
+        volatile WORD* ordinal = reinterpret_cast<volatile WORD*>(
+            static_cast<ULONG_PTR>(listWidget) + 0xAA);
+        before = *ordinal;
+        *ordinal = 0xFFFF;
+        after = *ordinal;
+    }
+}
+
+static void __cdecl TrackEditorCheckpointRebuildListAfterClear(DWORD callSite)
+{
+    DWORD listWidget = 0;
+    DWORD checkpointInfo = 0;
+    BYTE startFlagBefore = 0xFF;
+    BYTE startFlagAfter = 0xFF;
+    BYTE dirtyBefore = 0xFF;
+    BYTE dirtyAfter = 0xFF;
+    DWORD fault = 0;
+    DWORD builderCalled = 0;
+    DWORD dataRefreshCalled = 0;
+
+    listWidget = *reinterpret_cast<volatile DWORD*>(0x0078D68C);
+    if (listWidget)
+    {
+        checkpointInfo = *reinterpret_cast<volatile DWORD*>(
+            static_cast<ULONG_PTR>(listWidget));
+        if (checkpointInfo)
+        {
+            startFlagBefore = *reinterpret_cast<volatile BYTE*>(
+                static_cast<ULONG_PTR>(checkpointInfo) + 0x141);
+            dirtyBefore = *reinterpret_cast<volatile BYTE*>(
+                static_cast<ULONG_PTR>(listWidget) + 0x48);
+        }
+    }
+
+    __asm
+    {
+        mov eax, listWidget
+        mov edx, 2
+        mov ecx, 0x4E5000
+        call ecx
+        mov builderCalled, 1
+
+        mov eax, listWidget
+        mov eax, dword ptr[eax]
+        test eax, eax
+        jz trackeditor_v20_skip_data_refresh
+        mov ecx, 0x4EBCC0
+        call ecx
+        mov dataRefreshCalled, 1
+
+        mov eax, listWidget
+        mov byte ptr[eax + 0x48], 1
+
+        trackeditor_v20_skip_data_refresh:
+    }
+
+    if (checkpointInfo)
+        startFlagAfter = *reinterpret_cast<volatile BYTE*>(
+            static_cast<ULONG_PTR>(checkpointInfo) + 0x141);
+    if (listWidget)
+        dirtyAfter = *reinterpret_cast<volatile BYTE*>(
+            static_cast<ULONG_PTR>(listWidget) + 0x48);
+}
+
+void __declspec(naked) a_TrackEditorCheckpointIndexFix()
+{
+    __asm
+    {
+        mov ecx, 0x58D8E0
+        call ecx
+
+        pushfd
+        pushad
+        push 0x58CDEB
+        call TrackEditorCheckpointResetStartRowAfterClear
+        add esp, 4
+
+        push 0x58CDEB
+        call TrackEditorCheckpointResetAddOrdinalOnClear
+        add esp, 4
+
+        push 0x58CDEB
+        call TrackEditorCheckpointRebuildListAfterClear
+        add esp, 4
+        popad
+        popfd
+
+        push 0x58CDF0
+        ret
+    }
+}
+
+void TrackEditorCheckpointIndexFix()
+{
+    injector::MakeJMP(0x58CDEB, a_TrackEditorCheckpointIndexFix, true);
+}
