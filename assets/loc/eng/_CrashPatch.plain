@@ -27,11 +27,27 @@ TEXT Kick Player
 
 #-------------------------------------------------------------------------------------
 SECTION: CrashPatch.seltrack
-Keys: 1
+Keys: 5
 
 ID   DefaultAmbience
 DESC (Original:) Default
 TEXT Default
+
+ID   AIRTIMEMINUTES
+DESC (Original:) %d Minutes
+TEXT %d Minutes
+
+ID   PTBGAMETYPENAME
+DESC (Original:) Pass The Bomb Type
+TEXT Pass The Bomb Type
+
+ID   VARPTBDEFAULT
+DESC (Original:) Default
+TEXT Default
+
+ID   VARPTBPERFECTWIN
+DESC (Original:) Perfect Win
+TEXT Perfect Win
 
 #-------------------------------------------------------------------------------------
 SECTION: CrashPatch.career

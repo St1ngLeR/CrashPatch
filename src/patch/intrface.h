@@ -111,25 +111,218 @@ void __declspec(naked) a_BombRunHUD()
     }
 }
 
-void __declspec(naked) a_CareerBar()
+extern "C" void __cdecl MPDrawLobbyAmbienceRow_C(const DWORD* originalStack);
+
+static const float CareerSpecsShopOffsetX = -180.0f;
+static volatile BYTE CareerSpecsShopLayout = 0;
+
+void __declspec(naked) a_CareerSpecsTextDraw()
 {
     __asm
     {
-        call sub_53B4B0
-        call sub_511400
+        pushfd
+        push eax
+        mov eax, [esp + 8]
 
-        jmp loc_5387C2
+        cmp eax, 0x56348B
+        je append_lobby_ambience_row
+        cmp eax, 0x5663D1  
+        jne restore_textdraw_context
+
+    append_lobby_ambience_row:
+        pushad
+        lea eax, [esp + 0x28]
+        push eax
+        call MPDrawLobbyAmbienceRow_C
+        add esp, 4
+        popad
+
+    restore_textdraw_context:
+        pop eax
+        popfd
+
+        push eax
+        cmp byte ptr [CareerSpecsShopLayout], 1
+        jne no_specs_text_shift
+
+        mov eax, [esp + 4]
+        cmp eax, 0x53B90A
+        je no_specs_text_shift
+        cmp eax, 0x53B5EA
+        jb no_specs_text_shift
+        cmp eax, 0x53BD3D
+        jae no_specs_text_shift
+
+        fld dword ptr [esp + 0x0C]
+        fadd dword ptr [CareerSpecsShopOffsetX]
+        fstp dword ptr [esp + 0x0C]
+
+    no_specs_text_shift:
+        pop eax
+        push esi
+        push edi
+        push ebp
+        mov ebp, esp
+        push 0x482935
+        retn
+    }
+}
+
+void __declspec(naked) a_CareerSpecsQuadDraw()
+{
+    __asm
+    {
+        cmp byte ptr [CareerSpecsShopLayout], 1
+        jne run_specs_quad_normally
+        cmp dword ptr [esp], 0x53B661
+        je skip_duplicate_specs_background
+
+    run_specs_quad_normally:
+        push ecx
+        push esi
+        push edi
+        push ebp
+        sub esp, 0x68
+
+        push eax
+        cmp byte ptr [CareerSpecsShopLayout], 1
+        jne no_specs_quad_shift
+
+        mov eax, [esp + 0x7C]
+        cmp eax, 0x53B84C
+        jb no_specs_quad_shift
+        cmp eax, 0x53BD3D
+        jae no_specs_quad_shift
+
+        fld dword ptr [esp + 0x80]
+        fadd dword ptr [CareerSpecsShopOffsetX]
+        fstp dword ptr [esp + 0x80]
+        fld dword ptr [esp + 0x88]
+        fadd dword ptr [CareerSpecsShopOffsetX]
+        fstp dword ptr [esp + 0x88]
+
+    no_specs_quad_shift:
+        pop eax
+        push 0x60F0A7
+        retn
+
+    skip_duplicate_specs_background:
+        ret 0x1C
+    }
+}
+
+void __declspec(naked) a_CareerSpecsImageDraw()
+{
+    __asm
+    {
+        push ecx
+        push esi
+        push edi
+        push ebp
+        sub esp, 0x68
+
+        push eax
+        cmp byte ptr [CareerSpecsShopLayout], 1
+        jne no_specs_image_shift
+
+        mov eax, [esp + 0x7C]
+        cmp eax, 0x53B84C
+        jb no_specs_image_shift
+        cmp eax, 0x53BD3D
+        jae no_specs_image_shift
+
+        fld dword ptr [esp + 0x80]
+        fadd dword ptr [CareerSpecsShopOffsetX]
+        fstp dword ptr [esp + 0x80]
+        fld dword ptr [esp + 0x88]
+        fadd dword ptr [CareerSpecsShopOffsetX]
+        fstp dword ptr [esp + 0x88]
+
+    no_specs_image_shift:
+        pop eax
+        push 0x60F957
+        retn
+    }
+}
+
+void __declspec(naked) a_CareerSpecsBarDraw()
+{
+    __asm
+    {
+        push eax
+        cmp byte ptr [CareerSpecsShopLayout], 1
+        jne no_specs_bar_shift
+
+        mov eax, [esp + 4]
+        cmp eax, 0x53B1A0
+        jb no_specs_bar_shift
+        cmp eax, 0x53B4A5
+        jae no_specs_bar_shift
+
+        fld dword ptr [esp + 8]
+        fadd dword ptr [CareerSpecsShopOffsetX]
+        fstp dword ptr [esp + 8]
+        fld dword ptr [esp + 0x10]
+        fadd dword ptr [CareerSpecsShopOffsetX]
+        fstp dword ptr [esp + 0x10]
+
+    no_specs_bar_shift:
+        pop eax
+        push ebx
+        push ecx
+        push esi
+        push edi
+        push ebp
+        push 0x60E525
+        retn
+    }
+}
+
+void __declspec(naked) a_CareerSpecsEntry()
+{
+    __asm
+    {
+        mov byte ptr [CareerSpecsShopLayout], 0
+        cmp dl, byte ptr ds:[0x78ED10]
+        jne render_specs_in_place
+
+        mov byte ptr [CareerSpecsShopLayout], 1
+        push 0x5387C2
+        retn
+
+    render_specs_in_place:
+        call sub_53B4B0
+        push 0x5387C2
+        retn
 
     sub_53B4B0:
         push 0x53B4B0
+        retn
+    }
+}
+
+void __declspec(naked) a_CareerSpecsAfterPanels()
+{
+    __asm
+    {
+        call sub_511400
+
+        cmp byte ptr [CareerSpecsShopLayout], 1
+        jne career_specs_done
+
+        call sub_53B4B0
+        mov byte ptr [CareerSpecsShopLayout], 0
+
+    career_specs_done:
+        push 0x5387F8
         retn
 
     sub_511400:
         push 0x511400
         retn
 
-    loc_5387C2:
-        push 0x5387C2
+    sub_53B4B0:
+        push 0x53B4B0
         retn
     }
 }
@@ -210,6 +403,11 @@ void FixNotAvailablePTP()
 void FixCrash_GarageCurrLine()
 {
     injector::MakeNOP(0x533BA8, 6, true);
+}
+
+void FixGarageBackFromEmptyTuningList()
+{
+    injector::MakeNOP(0x538F33, 2, true);
 }
 
 void FinishScreenBlinds()
@@ -358,10 +556,24 @@ void FixObjectiveTextNewLineAppend()
     injector::MakeNOP(0x646E1C, 5, true);
 }
 
-void CareerBar()    // TODO
+void MultiplayerLobbyAmbienceTextDrawHook()
 {
-    injector::MakeJMP(0x5387BD, a_CareerBar, true);
-    //injector::MakeJMP(0x535C67, a_GarageState, true);
+    injector::MakeJMP(0x482930, a_CareerSpecsTextDraw, true);
+}
+
+void CareerBar()
+{
+    injector::MakeJMP(0x5387BD, a_CareerSpecsEntry, true);
+    injector::MakeJMP(0x5387F3, a_CareerSpecsAfterPanels, true);
+
+    injector::MakeNOP(0x53B5E4, 6, true);
+
+    injector::MakeNOP(0x5387F1, 2, true);
+
+    injector::MakeJMP(0x482930, a_CareerSpecsTextDraw, true);
+    injector::MakeJMP(0x60F0A0, a_CareerSpecsQuadDraw, true);
+    injector::MakeJMP(0x60F950, a_CareerSpecsImageDraw, true);
+    injector::MakeJMP(0x60E520, a_CareerSpecsBarDraw, true);
 }
 
 void ColoredCarsOnRadar()
@@ -782,143 +994,6 @@ void __declspec(naked) a_EventParticipationCond()
 void EventParticipationCond()
 {
     injector::MakeJMP(0x514FEB, a_EventParticipationCond, true);
-}
-
-const char* speedmode_cp_key = "CPX";
-const char* speedmode_cp_section = "CrashPatch.speedmode";
-
-void __declspec(naked) a_BombRunHUD2()
-{
-    __asm
-    {
-        jne loc_5B25FA
-
-        mov eax, ds: [0x7CF700]
-        call sub_5EA350
-        fld dword ptr [eax+0x1C]
-        mov eax,[esp+0x90]
-        mov eax,[eax+0x195]
-        sar eax,0x18
-        lea edx,[eax*8]
-        fadd dword ptr ds: [0x6E4B0A]
-        mov eax,ds: [0x78CEE0]
-        fadd dword ptr ds: [0x6E4B0E]
-        mov eax,[edx+eax]
-        fstp dword ptr [esp+0x38]
-        call sub_5DA0E0
-        call sub_5061B0
-        push 00
-        push 0x3F800000
-        fld dword ptr [esp+0x40]
-        push 0x42960000
-        fadd dword ptr ds: [0x6E4B12]
-        sub esp,0x4
-        fstp dword ptr [esp]
-        push 0x41A00000
-        push [esp+0x4C]
-        mov edx,eax
-        call sub_4A7710
-
-    //    mov eax, ds: [0x7E3110]
-    //    mov edi, 0x7CCA30
-
-    //    mov ebx, speedmode_cp_key
-    //    mov esi, eax
-    //    mov edx, speedmode_cp_section
-    //    push edi
-
-    //strloop:
-    //    mov al, [esi]
-    //    mov [edi], al
-    //    cmp al,00
-    //    je next
-    //    mov al,[esi+01]
-    //    add esi,02
-    //    mov [edi+01],al
-    //    add edi,02
-    //    cmp al,00
-    //    jne strloop
-
-    //next:
-    //    pop edi
-    //    mov eax, ds: [0x7E3110]
-    //    call sub_66F410
-    //    mov ebx,-1
-    //    mov edx,eax
-    //    lea eax,[esp+0x8]
-    //    call sub_69586C
-    //    mov edx,eax
-    //    mov eax,0x7CC980
-    //    call sub_695F1D
-    //    lea eax,[esp+0x8]
-    //    xor edx,edx
-    //    mov edi,0x7CCA30
-    //    call sub_6959C9
-    //    mov eax,0x7CC980
-    //    mov ecx,ds: [0x7CC988]
-    //    call sub_695F89
-    //    mov esi,eax
-    //    push edi
-    //    mov eax,ecx
-    //    shr ecx,02
-    //    repne movsd 
-    //    mov cl,al
-    //    and cl,03
-    //    repne movsb 
-    //    pop edi
-
-
-        jmp loc_5B1FFC
-
-    sub_695F89:
-        push 0x695F89
-        retn
-
-    sub_6959C9:
-        push 0x6959C9
-        retn
-
-    sub_695F1D:
-        push 0x695F1D
-        retn
-
-    sub_69586C:
-        push 0x69586C
-        retn
-
-    sub_66F410:
-        push 0x66F410
-        retn
-
-    sub_4A7710:
-        push 0x4A7710
-        retn
-
-    sub_5061B0:
-        push 0x5061B0
-        retn
-
-    sub_5DA0E0:
-        push 0x5DA0E0
-        retn
-
-    sub_5EA350:
-        push 0x5EA350
-        retn
-
-    loc_5B25FA:
-        push 0x5B25FA
-        retn
-
-    loc_5B1FFC:
-        push 0x5B1FFC
-        retn
-    }
-}
-
-void BombRunHUD2()
-{
-    injector::MakeJMP(0x5B1FF6, a_BombRunHUD2, true);
 }
 
 void InputBoxCursorFix()

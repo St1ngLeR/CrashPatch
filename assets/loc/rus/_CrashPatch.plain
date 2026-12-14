@@ -27,11 +27,27 @@ TEXT Выгнать игрока
 
 #-------------------------------------------------------------------------------------
 SECTION: CrashPatch.seltrack
-Keys: 1
+Keys: 5
 
 ID   DefaultAmbience
 DESC (Original:) Default
 TEXT По умолчанию
+
+ID   AIRTIMEMINUTES
+DESC (Original:) %d Minutes
+TEXT %d минут
+
+ID   PTBGAMETYPENAME
+DESC (Original:) Pass The Bomb Type
+TEXT Тип передачи бомбы
+
+ID   VARPTBDEFAULT
+DESC (Original:) Default
+TEXT По умолчанию
+
+ID   VARPTBPERFECTWIN
+DESC (Original:) Perfect Win
+TEXT Идеальная победа
 
 #-------------------------------------------------------------------------------------
 SECTION: CrashPatch.career

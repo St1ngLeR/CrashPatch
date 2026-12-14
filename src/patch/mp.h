@@ -395,6 +395,7 @@ void __declspec(naked) a_mplobby_init1()
     {
         mov byte ptr [mplobby_init], 1
         call sub_55A860
+
         jmp loc_564E3D
 
     sub_55A860:

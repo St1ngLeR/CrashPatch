@@ -22,7 +22,6 @@ struct SelectionSlot
 };
 static SelectionSlot g_selectionSlots[kSelectionSlots] = {};
 static volatile LONG g_selectionClock = 0;
-static volatile LONG g_selectionDrawHookCallCount = 0;
 
 static DWORD KeyboardManager()
 {
@@ -533,21 +532,12 @@ static DWORD BoundedTextLength(const char* text, DWORD limit)
 
 static void DrawSelectionBackground(void* box, const DWORD* drawArgs)
 {
-    const LONG drawCall = InterlockedIncrement(&g_selectionDrawHookCallCount);
+    if (!box)
+        return;
+
     const bool activeBox = IsActiveEditBox(box);
     SelectionState* selection = FindSelectionState(box);
-
     const BYTE* boxBytes = reinterpret_cast<const BYTE*>(box);
-    const BYTE flags21 = (box && !IsBadReadPtr(boxBytes + 0x21, 1)) ? boxBytes[0x21] : 0;
-    const BYTE editMode = (box && !IsBadReadPtr(boxBytes + 0x56, 1)) ? boxBytes[0x56] : 0;
-    WORD widgetCaret = 0;
-    if (box && !IsBadReadPtr(boxBytes + 0x19E, sizeof(WORD)))
-        widgetCaret = *reinterpret_cast<const WORD*>(boxBytes + 0x19E);
-
-    if (!box)
-    {
-        return;
-    }
     if (!drawArgs)
     {
         return;

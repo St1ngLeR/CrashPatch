@@ -7,8 +7,6 @@
 
 DWORD WINAPI MainTHREAD(LPVOID)
 {
-	//AllocConsole();
-	//freopen("CONOUT$", "w", stdout);
 	Init();
 	return 0;
 }
@@ -25,6 +23,13 @@ BOOL WINAPI DllMain(HMODULE hModule, DWORD reason, LPVOID reserved)
 		DisableThreadLibraryCalls(hModule);
 
 		InstallEarlyHooks();
+
+		InstallTextureHashInsertHooksEarly();
+		ExtendTextureHashTableInitEarly();
+
+		ExtendTexturesLimit();
+
+		AnimatedVegetationPatch::Install();
 
 		HANDLE thread = CreateThread(nullptr, 0, MainTHREAD, nullptr, 0, nullptr);
 		if (thread)

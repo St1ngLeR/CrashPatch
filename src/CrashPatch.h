@@ -1,9 +1,6 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <mutex>
 #include <string>
 #include <thread>
 
@@ -17,12 +14,14 @@
 #include "cdmain.h"
 
 #include "patch/global.h"
+#include "patch/texlimit.h"
 #include "patch/mp.h"
 #include "patch/testdrive.h"
 #include "patch/intrface.h"
 #include "patch/textedit.h"
 #include "patch/gameplay.h"
 #include "patch/gammaramp.h"
+#include "patch/vegetation.h"
 
 using namespace std::chrono_literals;
 
@@ -30,23 +29,34 @@ HMODULE g_hModule = nullptr;
 
 LONG WINAPI CrashHandler(EXCEPTION_POINTERS* pExceptionInfo)
 {
-    std::string dumpPath = CDDir() + "\\minidumps\\";
-    std::filesystem::create_directories(dumpPath);
-
-    std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
-    std::time_t time_since_epoch = std::chrono::system_clock::to_time_t(now);
-    long long timestamp_int = static_cast<long long>(time_since_epoch);
-    std::string filename = dumpPath + "crashpatch_" + std::to_string(timestamp_int) + ".dmp";
-    HANDLE hFile = CreateFile(filename.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile != INVALID_HANDLE_VALUE)
+    try
     {
-        MINIDUMP_EXCEPTION_INFORMATION minidumpInfo;
-        minidumpInfo.ExceptionPointers = pExceptionInfo;
-        minidumpInfo.ThreadId = GetCurrentThreadId();
-        minidumpInfo.ClientPointers = FALSE;
-        MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), hFile, MiniDumpNormal, &minidumpInfo, NULL, NULL);
-        CloseHandle(hFile);
+        const std::string dumpPath = CDDir() + "\\minidumps\\";
+        std::error_code ec;
+        std::filesystem::create_directories(dumpPath, ec);
+
+        const auto now = std::chrono::system_clock::now();
+        const auto timestamp = std::chrono::system_clock::to_time_t(now);
+        const std::string filename = dumpPath + "crashpatch_" +
+            std::to_string(static_cast<long long>(timestamp)) + ".dmp";
+
+        HANDLE hFile = CreateFileA(
+            filename.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile != INVALID_HANDLE_VALUE)
+        {
+            MINIDUMP_EXCEPTION_INFORMATION minidumpInfo{};
+            minidumpInfo.ExceptionPointers = pExceptionInfo;
+            minidumpInfo.ThreadId = GetCurrentThreadId();
+            minidumpInfo.ClientPointers = FALSE;
+            MiniDumpWriteDump(
+                GetCurrentProcess(), GetCurrentProcessId(), hFile,
+                MiniDumpNormal, &minidumpInfo, nullptr, nullptr);
+            CloseHandle(hFile);
+        }
     }
+    catch (...) {}
+
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -65,9 +75,7 @@ namespace
     constexpr auto KEY_DYNAMIC_SKYBOX = "DynamicSkyBox";
     constexpr auto KEY_VIGNETTE_GAMEPLAY = "ShowVignetteDuringGameplay";
     constexpr auto KEY_OIL_TIRES = "OilOnTires";
-
-    // Default values (all disabled)
-    constexpr int DEFAULT_DISABLED = 0;
+    constexpr auto KEY_ANIMATED_VEGETATION = "AnimatedVegetation";
 
     // Configuration structure
     struct PatchConfig
@@ -83,6 +91,7 @@ namespace
         bool dynamicSkyBox = false;
         bool showVignetteDuringGameplay = false;
         bool oilOnTires = false;
+        bool animatedVegetation = false;
 
         static PatchConfig loadFromFile(const std::filesystem::path& configPath)
         {
@@ -104,22 +113,35 @@ namespace
                         return defaultValue;
                     }
                 };
+
+                auto readInt = [&](const char* key, int defaultValue) -> int
+                {
+                    try
+                    {
+                        return iniFile[CONFIG_SECTION].get<int>(key);
+                    }
+                    catch (...)
+                    {
+                        return defaultValue;
+                    }
+                };
                 
-                cfg.playerIdleInPTB = readBool(KEY_PLAYER_IDLE, DEFAULT_DISABLED);
-                cfg.testDriveRespawn = readBool(KEY_TESTDRIVE_RESPAWN, DEFAULT_DISABLED);
-                cfg.skipTitleScreen = readBool(KEY_SKIP_TITLE, DEFAULT_DISABLED);
-                cfg.showUserNameInMainMenu = readBool(KEY_SHOW_USERNAME, DEFAULT_DISABLED);
-                cfg.enableSpeedLimiter = readBool(KEY_SPEED_LIMITER, DEFAULT_DISABLED);
-                cfg.allowSpeedHack = readBool(KEY_SPEED_HACK, DEFAULT_DISABLED);
-                cfg.testDriveInMultiplayer = readBool(KEY_TESTDRIVE_MP, DEFAULT_DISABLED);
-                cfg.allowRandomNumPlates = readBool(KEY_RANDOM_PLATES, DEFAULT_DISABLED);
-                cfg.dynamicSkyBox = readBool(KEY_DYNAMIC_SKYBOX, DEFAULT_DISABLED);
-                cfg.showVignetteDuringGameplay = readBool(KEY_VIGNETTE_GAMEPLAY, DEFAULT_DISABLED);
-                cfg.oilOnTires = readBool(KEY_OIL_TIRES, DEFAULT_DISABLED);
+                cfg.playerIdleInPTB = readBool(KEY_PLAYER_IDLE, false);
+                cfg.testDriveRespawn = readBool(KEY_TESTDRIVE_RESPAWN, false);
+                cfg.skipTitleScreen = readBool(KEY_SKIP_TITLE, false);
+                cfg.showUserNameInMainMenu = readBool(KEY_SHOW_USERNAME, false);
+                cfg.enableSpeedLimiter = readBool(KEY_SPEED_LIMITER, false);
+                cfg.allowSpeedHack = readBool(KEY_SPEED_HACK, false);
+                cfg.testDriveInMultiplayer = readBool(KEY_TESTDRIVE_MP, false);
+                cfg.allowRandomNumPlates = readBool(KEY_RANDOM_PLATES, false);
+                cfg.dynamicSkyBox = readBool(KEY_DYNAMIC_SKYBOX, false);
+                cfg.showVignetteDuringGameplay = readBool(KEY_VIGNETTE_GAMEPLAY, false);
+                cfg.oilOnTires = readBool(KEY_OIL_TIRES, false);
+                cfg.animatedVegetation = readBool(KEY_ANIMATED_VEGETATION, false);
             }
-            catch (const std::exception& e)
+            catch (...)
             {
-                std::cerr << "Failed to load config: " << e.what() << std::endl;
+                // Keep defaults when the optional configuration cannot be read.
             }
             return cfg;
         }
@@ -156,6 +178,9 @@ void Init()
     std::filesystem::path configPath = moduleDir / "CrashPatch.ini";
     PatchConfig cfg = PatchConfig::loadFromFile(configPath);
 
+    AnimatedVegetationPatch::SetUpdateInterval(static_cast<DWORD>(10));
+    AnimatedVegetationPatch::SetEnabled(cfg.animatedVegetation);
+
     // Apply one‑time patches
     skip_intro = cfg.skipTitleScreen; 
 
@@ -172,7 +197,7 @@ void Init()
         TestDriveRespawn();
 
     // Always‑called one‑time patches (no condition)
-    //CrshPath();
+    SaveContentUnlimit();
     FixLaunchParameters();
     NoPauseOnWindowNotFocused();
     ExtendedViewRange();
@@ -212,7 +237,9 @@ void Init()
     TypoFix_WreckPerfectWin();
     EventParticipationCond();
     MissileCapacity();
+    MissileFlightStabilityFix();
     MPKick();
+    MultiplayerLobbyAmbienceTextDrawHook();
     FixCrash_MissileAmmo();
     SwitchToSpectator();
     DisableCarHorn();
@@ -223,12 +250,15 @@ void Init()
     AllCarsInMP();
     CareerProgressPercentFix();
     IronhorzeBumperFix();
-    SaveContentUnlimit();
     ScreenshotHUD();
     StuntScoreFix();
+    StuntShowAirTime();
+    PassTheBombPerfectWin();
     ScreenshotAlphaFix();   // by Fixik
+    FixGarageBackFromEmptyTuningList();
+    MinigunGameDBSValues();
 
-    // --- Main loop (runs until g_running is set to false) ---
+    // --- Main loop ---
     while (g_running.load(std::memory_order_relaxed))
     {
         // Apply periodic patches (some conditional on config)
@@ -265,8 +295,6 @@ void Init()
         FixTaskbar();
         MaintainGammaRamp();
 
-        // Sleep to reduce CPU usage. Original was 1ms; increased to 10ms.
-        // Adjust based on required responsiveness.
         std::this_thread::sleep_for(10ms);
     }
 }

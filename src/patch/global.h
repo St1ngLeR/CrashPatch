@@ -688,12 +688,12 @@ void __declspec(naked) a_CrshPath()
 void CrshPath()
 {
     injector::WriteMemory(0x6FF90E, '\0', true);
-    injector::MakeJMP(0x672141, a_CrshPath, true);
-    injector::MakeNOP(0x672119, 7, true);
-    injector::MakeNOP(0x67221F, 5, true);
-    injector::MakeNOP(0x672146, 5, true);
-    injector::MakeJMP(0x672234, 0x672303, true);
-    injector::MakeJMP(0x6723C3, 0x6720EB, true);
+    injector::MakeJMP(0x67202C, a_CrshPath, true);
+    //injector::MakeNOP(0x672119, 7, true);
+    //injector::MakeNOP(0x67221F, 5, true);
+    //injector::MakeNOP(0x672146, 5, true);
+    //injector::MakeJMP(0x672234, 0x672303, true);
+    //injector::MakeJMP(0x6723C3, 0x6720EB, true);
 }
 
 void VignetteDuringGameplay()
@@ -736,12 +736,6 @@ void ExtendAISetupsLimit()
 
     injector::WriteMemory(0x5D5C44, (ai_setup_limit * 16) + 4, true);
     injector::WriteMemory(0x5D5C69, (ai_setup_limit * 16) + 4, true);
-}
-
-void ExtendTexturesLimit()
-{
-    injector::WriteMemory<BYTE>(0x5E583E, 0xEB, true);
-    //injector::MakeNOP(0x5E582D, 2, true);   
 }
 
 void FixMenuAmb()

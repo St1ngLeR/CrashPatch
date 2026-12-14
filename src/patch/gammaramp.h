@@ -1,5 +1,6 @@
 #include <d3d9.h>
 #include <d3dcompiler.h>
+#include <cstdint>
 
 constexpr DWORD kGammaWrapperGlobal = 0x7CF6FC;
 constexpr size_t kRampBytes = 0x600;
@@ -71,7 +72,7 @@ inline bool IsIDirect3D9ExIid(REFIID iid)
 
 inline std::atomic<bool> g_enabled{ true };
 inline std::atomic<bool> g_latestRampReady{ false };
-inline std::atomic<bool> g_gameWindowed{ false };
+inline std::atomic<bool> g_usableGameGammaRampReady{ false };
 inline std::atomic<unsigned long long> g_rampRevision{ 0 };
 inline std::atomic<bool> g_hardwareGammaNeutralized{ false };
 inline SRWLOCK g_rampLock = SRWLOCK_INIT;
@@ -81,6 +82,28 @@ inline UINT g_lastHardwareGammaSwapChain = 0;
 inline DWORD g_lastHardwareGammaFlags = 0;
 inline std::atomic<bool> g_lastHardwareGammaRampReady{ false };
 inline GameGammaRamp g_latestRamp{};
+
+// The F5 TGA writer at 0x631010 reads three 256-byte lookup tables from the
+// current video-mode object (+0x90, +0x190, +0x290). Those tables are native
+// screenshot gamma transforms. When the current backbuffer already contains
+// the CrashPatch shader result, the TGA writer must not apply them again.
+constexpr DWORD kScreenshotWriterAddress = 0x00631010;
+constexpr size_t kScreenshotWriterPrologueSize = 5;
+constexpr DWORD kScreenshotGammaTablesOffset = 0x90;
+constexpr size_t kScreenshotGammaTablesSize = 0x300;
+inline BYTE g_screenshotWriterOriginalBytes[kScreenshotWriterPrologueSize]{};
+inline BYTE* g_screenshotWriterTarget = nullptr;
+inline BYTE* g_screenshotWriterTrampoline = nullptr;
+inline std::atomic<bool> g_screenshotWriterHookInstalled{ false };
+
+struct ScreenshotGammaLutState
+{
+    uintptr_t videoMode = 0;
+    BYTE originalTables[kScreenshotGammaTablesSize]{};
+    unsigned int depth = 0;
+    bool active = false;
+};
+inline thread_local ScreenshotGammaLutState g_screenshotGammaLutState{};
 
 // LoadLibraryA interception is installed from DllMain, before Crashday
 // calls LoadLibraryA("...\\dx9.dll") and then dx9_init.
@@ -132,6 +155,11 @@ inline EndSceneFn g_originalEndScene = nullptr;
 // Recheck tracked device method slots during periodic maintenance.
 // The existing CrashPatch maintenance loop runs at approximately 10 ms.
 inline SRWLOCK g_deviceHookRepairLock = SRWLOCK_INIT;
+// The device, gamma shader, ramp texture and frame texture are shared by
+// Present/Reset callbacks. Serialize their lifetime and use across threads.
+inline SRWLOCK g_gammaRenderLock = SRWLOCK_INIT;
+inline thread_local unsigned int g_gammaRenderLockDepth = 0;
+inline std::atomic<bool> g_gammaResetInProgress{ false };
 
 // Track the default and every additional swap chain returned by the device.
 // Each additional record holds one COM reference until Reset/shutdown so
@@ -149,6 +177,27 @@ inline SwapChainPresentFn g_originalSwapChainPresent = nullptr;
 inline AdditionalSwapChainHook g_additionalSwapChains[kMaxTrackedAdditionalSwapChains]{};
 inline size_t g_additionalSwapChainCount = 0;
 inline thread_local bool g_insideGammaPresent = false;
+
+// SRW locks are not recursive. D3D callbacks can re-enter through a swap-chain
+// Present/Reset path on the same thread, so track nesting per thread and only
+// acquire the underlying lock at the outermost level.
+struct GammaRenderGuard
+{
+    GammaRenderGuard()
+    {
+        if (g_gammaRenderLockDepth++ == 0)
+            AcquireSRWLockExclusive(&g_gammaRenderLock);
+    }
+
+    ~GammaRenderGuard()
+    {
+        if (g_gammaRenderLockDepth && --g_gammaRenderLockDepth == 0)
+            ReleaseSRWLockExclusive(&g_gammaRenderLock);
+    }
+
+    GammaRenderGuard(const GammaRenderGuard&) = delete;
+    GammaRenderGuard& operator=(const GammaRenderGuard&) = delete;
+};
 
 inline void* g_wrapperObject = nullptr;
 inline void* g_wrapperOriginalVtable = nullptr;
@@ -194,6 +243,208 @@ inline bool IsReadableRange(const void* address, size_t size)
     return protection == PAGE_READONLY || protection == PAGE_READWRITE ||
         protection == PAGE_WRITECOPY || protection == PAGE_EXECUTE_READ ||
         protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
+}
+
+// Called around the native sub_631010 TGA writer. The function's machine code
+// uses all three byte LUTs at videoMode + 0x90, +0x190 and +0x290. Replace
+// those LUTs with identity while the CrashPatch game curve is active. The
+// writer reads a backbuffer through the DX9 wrapper and then performs its own
+// CPU-side LUT conversion, so retaining the native LUT here applies gamma a
+// second time. Native curves are restored immediately after the TGA writer.
+inline void __cdecl BeginScreenshotGammaLutBypass(void* videoMode)
+{
+    ScreenshotGammaLutState& state = g_screenshotGammaLutState;
+    if (state.depth++ != 0)
+        return;
+
+    state.active = false;
+    state.videoMode = 0;
+
+    // The F5 input callback may run after the scene's EndScene but before
+    // Present. Do not gate this bypass on a per-frame flag: the screenshot
+    // reader obtains the current image through the wrapper, and the native
+    // TGA conversion would otherwise apply these same game LUTs a second time.
+    // Scope the identity LUT strictly to this writer invocation; the original
+    // tables are restored immediately after it returns.
+    if (!videoMode ||
+        !g_enabled.load(std::memory_order_acquire) ||
+        !g_usableGameGammaRampReady.load(std::memory_order_acquire))
+        return;
+
+    BYTE* tables = reinterpret_cast<BYTE*>(videoMode) + kScreenshotGammaTablesOffset;
+    if (!IsReadableRange(tables, kScreenshotGammaTablesSize))
+        return;
+
+    memcpy(state.originalTables, tables, kScreenshotGammaTablesSize);
+    state.videoMode = reinterpret_cast<uintptr_t>(videoMode);
+
+    // The three 256-byte LUTs are contiguous in the native video-mode object.
+    for (unsigned channel = 0; channel < 3; ++channel)
+    {
+        BYTE* table = tables + channel * 0x100;
+        for (unsigned value = 0; value < 256; ++value)
+            table[value] = static_cast<BYTE>(value);
+    }
+
+    state.active = true;
+}
+
+inline void __cdecl EndScreenshotGammaLutBypass()
+{
+    ScreenshotGammaLutState& state = g_screenshotGammaLutState;
+    if (state.depth == 0)
+        return;
+    if (--state.depth != 0)
+        return;
+
+    if (state.active && state.videoMode)
+    {
+        BYTE* tables = reinterpret_cast<BYTE*>(state.videoMode) + kScreenshotGammaTablesOffset;
+        if (IsReadableRange(tables, kScreenshotGammaTablesSize))
+            memcpy(tables, state.originalTables, kScreenshotGammaTablesSize);
+    }
+
+    state.active = false;
+    state.videoMode = 0;
+}
+
+#if defined(_M_IX86)
+__declspec(naked) void ScreenshotGammaLutBypassHook()
+{
+    __asm
+    {
+        // Crashday calls sub_631010 with EAX=videoMode and EDX=filename.
+        // Preserve its custom register ABI around the C++ scope helpers.
+        pushad
+        push eax
+        call BeginScreenshotGammaLutBypass
+        add esp, 4
+        popad
+
+        // The trampoline replays the five verified one-byte PUSH instructions
+        // replaced at the native function entry, then jumps to 0x631015.
+        call dword ptr [g_screenshotWriterTrampoline]
+
+        // Preserve the original EAX return value while restoring the native LUTs.
+        pushad
+        call EndScreenshotGammaLutBypass
+        popad
+        ret
+    }
+}
+#else
+inline void ScreenshotGammaLutBypassHook() {}
+#endif
+
+inline bool InstallScreenshotGammaLutBypassHook()
+{
+#if !defined(_M_IX86)
+    return false;
+#else
+    if (g_screenshotWriterHookInstalled.load(std::memory_order_acquire))
+        return true;
+
+    auto* target = reinterpret_cast<BYTE*>(static_cast<uintptr_t>(kScreenshotWriterAddress));
+    static constexpr BYTE expectedPrologue[kScreenshotWriterPrologueSize] =
+        { 0x53, 0x51, 0x56, 0x57, 0x55 }; // push ebx/ecx/esi/edi/ebp
+    if (!IsReadableRange(target, sizeof(expectedPrologue)) ||
+        memcmp(target, expectedPrologue, sizeof(expectedPrologue)) != 0)
+        return false;
+
+    BYTE* trampoline = static_cast<BYTE*>(VirtualAlloc(nullptr, 10,
+        MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!trampoline)
+        return false;
+
+    memcpy(trampoline, expectedPrologue, sizeof(expectedPrologue));
+    trampoline[5] = 0xE9;
+    const uint32_t trampolineBackDelta = static_cast<uint32_t>(
+        reinterpret_cast<uintptr_t>(target + sizeof(expectedPrologue)) -
+        reinterpret_cast<uintptr_t>(trampoline + 10));
+    memcpy(trampoline + 6, &trampolineBackDelta, sizeof(trampolineBackDelta));
+    FlushInstructionCache(GetCurrentProcess(), trampoline, 10);
+
+    DWORD oldProtection = 0;
+    if (!VirtualProtect(target, sizeof(expectedPrologue), PAGE_EXECUTE_READWRITE, &oldProtection))
+    {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return false;
+    }
+
+    memcpy(g_screenshotWriterOriginalBytes, target, sizeof(expectedPrologue));
+    g_screenshotWriterTarget = target;
+    g_screenshotWriterTrampoline = trampoline;
+
+    BYTE patch[kScreenshotWriterPrologueSize]{};
+    patch[0] = 0xE9;
+    const uint32_t hookDelta = static_cast<uint32_t>(
+        reinterpret_cast<uintptr_t>(&ScreenshotGammaLutBypassHook) -
+        reinterpret_cast<uintptr_t>(target + sizeof(patch)));
+    memcpy(patch + 1, &hookDelta, sizeof(hookDelta));
+    memcpy(target, patch, sizeof(patch));
+    FlushInstructionCache(GetCurrentProcess(), target, sizeof(patch));
+
+    const bool patchVerified = memcmp(target, patch, sizeof(patch)) == 0;
+    if (!patchVerified)
+    {
+        memcpy(target, expectedPrologue, sizeof(expectedPrologue));
+        FlushInstructionCache(GetCurrentProcess(), target, sizeof(expectedPrologue));
+        DWORD ignored = 0;
+        VirtualProtect(target, sizeof(expectedPrologue), oldProtection, &ignored);
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        g_screenshotWriterTarget = nullptr;
+        g_screenshotWriterTrampoline = nullptr;
+        memset(g_screenshotWriterOriginalBytes, 0, sizeof(g_screenshotWriterOriginalBytes));
+        return false;
+    }
+
+    DWORD ignored = 0;
+    VirtualProtect(target, sizeof(expectedPrologue), oldProtection, &ignored);
+    g_screenshotWriterHookInstalled.store(true, std::memory_order_release);
+    return true;
+#endif
+}
+
+inline void RestoreScreenshotGammaLutBypassHook()
+{
+#if defined(_M_IX86)
+    if (!g_screenshotWriterHookInstalled.load(std::memory_order_acquire) ||
+        !g_screenshotWriterTarget || !g_screenshotWriterTrampoline)
+        return;
+
+    BYTE expectedPatch[kScreenshotWriterPrologueSize]{};
+    expectedPatch[0] = 0xE9;
+    const uint32_t hookDelta = static_cast<uint32_t>(
+        reinterpret_cast<uintptr_t>(&ScreenshotGammaLutBypassHook) -
+        reinterpret_cast<uintptr_t>(g_screenshotWriterTarget + sizeof(expectedPatch)));
+    memcpy(expectedPatch + 1, &hookDelta, sizeof(hookDelta));
+
+    DWORD oldProtection = 0;
+    if (!VirtualProtect(g_screenshotWriterTarget, sizeof(expectedPatch), PAGE_EXECUTE_READWRITE, &oldProtection))
+        return;
+
+    bool restored = false;
+    if (memcmp(g_screenshotWriterTarget, expectedPatch, sizeof(expectedPatch)) == 0)
+    {
+        memcpy(g_screenshotWriterTarget, g_screenshotWriterOriginalBytes,
+            sizeof(g_screenshotWriterOriginalBytes));
+        FlushInstructionCache(GetCurrentProcess(), g_screenshotWriterTarget,
+            sizeof(g_screenshotWriterOriginalBytes));
+        restored = true;
+    }
+
+    DWORD ignored = 0;
+    VirtualProtect(g_screenshotWriterTarget, sizeof(expectedPatch), oldProtection, &ignored);
+
+    if (restored)
+    {
+        VirtualFree(g_screenshotWriterTrampoline, 0, MEM_RELEASE);
+        g_screenshotWriterTrampoline = nullptr;
+        g_screenshotWriterHookInstalled.store(false, std::memory_order_release);
+        g_screenshotWriterTarget = nullptr;
+        memset(g_screenshotWriterOriginalBytes, 0, sizeof(g_screenshotWriterOriginalBytes));
+    }
+#endif
 }
 
 inline bool SwapObjectVtable(void* object, void** replacement, void** expected = nullptr)
@@ -562,6 +813,7 @@ inline bool InstallDefaultSwapChainPresentHook(IDirect3DDevice9* device)
 inline HRESULT STDMETHODCALLTYPE HookCreateAdditionalSwapChain(IDirect3DDevice9* device,
     D3DPRESENT_PARAMETERS* parameters, IDirect3DSwapChain9** returnedSwapChain)
 {
+    GammaRenderGuard renderGuard;
     const HRESULT hr = g_originalCreateAdditionalSwapChain
         ? g_originalCreateAdditionalSwapChain(device, parameters, returnedSwapChain) : D3DERR_INVALIDCALL;
     if (device == g_device && SUCCEEDED(hr) && returnedSwapChain && *returnedSwapChain && *returnedSwapChain != g_defaultSwapChain)
@@ -574,6 +826,7 @@ inline HRESULT STDMETHODCALLTYPE HookCreateAdditionalSwapChain(IDirect3DDevice9*
 inline HRESULT STDMETHODCALLTYPE HookGetSwapChain(IDirect3DDevice9* device, UINT index,
     IDirect3DSwapChain9** returnedSwapChain)
 {
+    GammaRenderGuard renderGuard;
     const HRESULT hr = g_originalGetSwapChain
         ? g_originalGetSwapChain(device, index, returnedSwapChain) : D3DERR_INVALIDCALL;
     if (device == g_device && SUCCEEDED(hr) && returnedSwapChain && *returnedSwapChain && *returnedSwapChain != g_defaultSwapChain)
@@ -585,7 +838,11 @@ inline HRESULT STDMETHODCALLTYPE HookGetSwapChain(IDirect3DDevice9* device, UINT
 
 inline HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* parameters)
 {
+    GammaRenderGuard renderGuard;
     const bool trackedDevice = device == g_device;
+    if (trackedDevice)
+        g_gammaResetInProgress.store(true, std::memory_order_release);
+
     bool chainRestored = true;
     if (trackedDevice)
     {
@@ -593,11 +850,26 @@ inline HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9* device, D3DPRESENT_
         ReleaseDeviceResources();
     }
 
+    const bool wasHardwareGammaNeutralized = trackedDevice &&
+        g_hardwareGammaNeutralized.load(std::memory_order_acquire);
     const HRESULT hr = g_originalReset ? g_originalReset(device, parameters) : D3DERR_INVALIDCALL;
-    if (trackedDevice && SUCCEEDED(hr) && parameters)
+    if (trackedDevice && SUCCEEDED(hr))
     {
-        const bool nowWindowed = parameters->Windowed != FALSE;
-        if (nowWindowed && g_hardwareGammaNeutralized.load(std::memory_order_acquire) &&
+        g_hardwareGammaNeutralized.store(false, std::memory_order_release);
+
+        // The captured game curve is rendered into the backbuffer in both
+        // windowed and fullscreen modes. Keep the hardware LUT neutral in both
+        // modes as well; otherwise screenshot capture paths can read pixels
+        // that have already received the shader curve and receive the native
+        // curve a second time.
+        if (g_enabled.load(std::memory_order_acquire) &&
+            g_latestRampReady.load(std::memory_order_acquire) && g_originalSetGammaRamp)
+        {
+            g_originalSetGammaRamp(device, 0, D3DSGR_NO_CALIBRATION,
+                &kNeutralHardwareGammaRamp);
+            g_hardwareGammaNeutralized.store(true, std::memory_order_release);
+        }
+        else if (wasHardwareGammaNeutralized &&
             g_lastHardwareGammaRampReady.load(std::memory_order_acquire) && g_originalSetGammaRamp)
         {
             D3DGAMMARAMP savedRamp{};
@@ -610,14 +882,14 @@ inline HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9* device, D3DPRESENT_
             ReleaseSRWLockShared(&g_hardwareGammaRestoreLock);
             g_originalSetGammaRamp(device, swapChain, flags, &savedRamp);
         }
-        g_hardwareGammaNeutralized.store(false, std::memory_order_release);
-        g_gameWindowed.store(nowWindowed, std::memory_order_release);
     }
 
     if (trackedDevice && chainRestored)
     {
         (void)InstallDefaultSwapChainPresentHook(device);
     }
+    if (trackedDevice)
+        g_gammaResetInProgress.store(false, std::memory_order_release);
     return hr;
 }
 
@@ -629,6 +901,7 @@ inline HRESULT STDMETHODCALLTYPE HookEndScene(IDirect3DDevice9* device)
 inline void STDMETHODCALLTYPE HookSetGammaRamp(IDirect3DDevice9* device, UINT swapChain,
     DWORD flags, const D3DGAMMARAMP* ramp)
 {
+    GammaRenderGuard renderGuard;
     if (!g_originalSetGammaRamp)
         return;
 
@@ -636,11 +909,22 @@ inline void STDMETHODCALLTYPE HookSetGammaRamp(IDirect3DDevice9* device, UINT sw
     const bool trackedImplicitSwapChainRamp = trackedDeviceRamp && swapChain == 0;
     if (trackedImplicitSwapChainRamp)
     {
-        // Keep a copy even before the INI is parsed/enabled. If the first
-        // game ramp arrives early, a later Present can neutralize hardware
-        // while explicit ASI unload can still restore this native curve.
+        D3DGAMMARAMP rampToRestore = *ramp;
+        const bool wrapperSubmittedNeutralRamp =
+            memcmp(ramp, &kNeutralHardwareGammaRamp, sizeof(D3DGAMMARAMP)) == 0;
+        if (wrapperSubmittedNeutralRamp && g_latestRampReady.load(std::memory_order_acquire))
+        {
+            // GammaRampSetterHook has already captured the game's real curve
+            // and replaced only the wrapper's native argument with identity.
+            // Preserve the real curve here so an explicit ASI unload can
+            // restore the native device state instead of restoring identity.
+            AcquireSRWLockShared(&g_rampLock);
+            memcpy(&rampToRestore, &g_latestRamp, sizeof(rampToRestore));
+            ReleaseSRWLockShared(&g_rampLock);
+        }
+
         AcquireSRWLockExclusive(&g_hardwareGammaRestoreLock);
-        g_lastHardwareGammaRamp = *ramp;
+        g_lastHardwareGammaRamp = rampToRestore;
         g_lastHardwareGammaSwapChain = swapChain;
         g_lastHardwareGammaFlags = flags;
         g_lastHardwareGammaRampReady.store(true, std::memory_order_release);
@@ -648,26 +932,28 @@ inline void STDMETHODCALLTYPE HookSetGammaRamp(IDirect3DDevice9* device, UINT sw
     }
 
     const bool bakeIntoBackbuffer = trackedImplicitSwapChainRamp &&
-        g_enabled.load(std::memory_order_acquire) &&
-        !g_gameWindowed.load(std::memory_order_acquire);
+        g_enabled.load(std::memory_order_acquire);
     if (!bakeIntoBackbuffer)
     {
-        // The shared runtime vtable may also serve helper/auxiliary devices.
-        // Preserve native gamma on helper/auxiliary devices, additional
-        // swap chains, windowed presentation, and disabled-feature runs.
+        // Preserve native gamma on helper/auxiliary devices, additional swap
+        // chains, and runs where the backbuffer post-process is disabled.
         g_originalSetGammaRamp(device, swapChain, flags, ramp);
         return;
     }
 
-    if (swapChain == 0)
-        g_hardwareGammaNeutralized.store(true, std::memory_order_release);
-    g_originalSetGammaRamp(device, swapChain, D3DSGR_NO_CALIBRATION, &kNeutralHardwareGammaRamp);
+    // The original curve is retained in g_lastHardwareGammaRamp and baked by
+    // ApplyGammaPostProcess. Never leave it active in the hardware LUT: F5's
+    // screenshot path can read the presented image and otherwise apply this
+    // same curve on top of the already corrected backbuffer.
+    g_hardwareGammaNeutralized.store(true, std::memory_order_release);
+    g_originalSetGammaRamp(device, swapChain, D3DSGR_NO_CALIBRATION,
+        &kNeutralHardwareGammaRamp);
 }
 
 inline void EnsureHardwareGammaNeutralized(IDirect3DDevice9* device)
 {
     if (!device || device != g_device || !g_enabled.load(std::memory_order_acquire) ||
-        g_gameWindowed.load(std::memory_order_acquire) || !g_originalSetGammaRamp)
+        !g_originalSetGammaRamp)
         return;
 
     bool expected = false;
@@ -675,9 +961,10 @@ inline void EnsureHardwareGammaNeutralized(IDirect3DDevice9* device)
         return;
 
     // The game may have set its hardware ramp before the first Present.
-    // In exclusive fullscreen, reset the implicit swap-chain
-    // ramp from the render thread so the LUT is represented only in the backbuffer.
-    g_originalSetGammaRamp(device, 0, 0, &kNeutralHardwareGammaRamp);
+    // Keep the hardware LUT neutral in both windowed and fullscreen modes:
+    // the original curve is already applied to the backbuffer by the shader.
+    g_originalSetGammaRamp(device, 0, D3DSGR_NO_CALIBRATION,
+        &kNeutralHardwareGammaRamp);
 }
 
 inline bool RestoreDeviceMethodHooks()
@@ -726,6 +1013,7 @@ inline bool EnsureDeviceMethodHooksPresent();
 
 inline bool InstallDeviceHooks(IDirect3DDevice9* device)
 {
+    GammaRenderGuard renderGuard;
     if (!device || !IsReadableRange(device, sizeof(void*)))
         return false;
     void** nativeVtable = *reinterpret_cast<void***>(device);
@@ -857,6 +1145,7 @@ inline bool EnsureDeviceMethodSlot(void** vtable, size_t index, void* hook,
 
 inline bool EnsureDeviceMethodHooksPresent()
 {
+    GammaRenderGuard renderGuard;
     if (!g_device || !IsReadableRange(g_device, sizeof(void*)))
         return false;
 
@@ -913,7 +1202,6 @@ inline HRESULT STDMETHODCALLTYPE HookCreateDevice(IDirect3D9* self, UINT adapter
 
     if (SUCCEEDED(hr) && returnedDevice && *returnedDevice)
     {
-        g_gameWindowed.store(parameters ? parameters->Windowed != FALSE : true, std::memory_order_release);
         if (!g_device)
             InstallDeviceHooks(*returnedDevice);
     }
@@ -947,7 +1235,6 @@ inline HRESULT STDMETHODCALLTYPE HookFactoryExCreateDevice(IDirect3D9Ex* self, U
 
     if (SUCCEEDED(hr) && returnedDevice && *returnedDevice)
     {
-        g_gameWindowed.store(parameters ? parameters->Windowed != FALSE : true, std::memory_order_release);
         InstallDeviceHooks(*returnedDevice);
     }
     RestoreFactoryExVtable(self);
@@ -966,7 +1253,6 @@ inline HRESULT STDMETHODCALLTYPE HookCreateDeviceEx(IDirect3D9Ex* self, UINT ada
 
     if (SUCCEEDED(hr) && returnedDevice && *returnedDevice)
     {
-        g_gameWindowed.store(parameters ? parameters->Windowed != FALSE : true, std::memory_order_release);
         InstallDeviceHooks(reinterpret_cast<IDirect3DDevice9*>(*returnedDevice));
     }
     RestoreFactoryExVtable(self);
@@ -1360,6 +1646,9 @@ inline bool InstallEarlyHooks()
         InstallDx9FactoryHook(existingDx9);
     }
 
+    // sub_631010 is the native F5 TGA writer. Hook it before the game thread
+    // leaves LoadLibrary/DllMain so the first screenshot cannot bypass the fix.
+    InstallScreenshotGammaLutBypassHook();
     InstallDx9InitReturnHook();
     return loadLibraryHooked;
 }
@@ -1387,6 +1676,7 @@ inline BYTE GammaRampWordToByte(WORD value, bool byteTimes255)
 
 void __cdecl StoreGameRamp(const void* ramp)
 {
+    GammaRenderGuard renderGuard;
     // Capture immediately; dx9_init and the first ramp call can race worker startup.
     if (!IsReadableRange(ramp, sizeof(GameGammaRamp)))
     {
@@ -1422,6 +1712,7 @@ void __cdecl StoreGameRamp(const void* ramp)
                     allZero = false;
             }
         }
+        g_usableGameGammaRampReady.store(!allZero, std::memory_order_release);
         if (!allZero)
         {
             EnsureDeviceMethodHooksPresent();
@@ -1443,9 +1734,16 @@ __declspec(naked) void GammaRampSetterHook()
         add esp, 4
         popad
         popfd
-        // Keep the wrapper's original call sequence intact. Its D3D9
-        // SetGammaRamp call is neutralized only in fullscreen; the captured
-        // curve is baked into the backbuffer in both presentation modes.
+        // Keep the wrapper's native call sequence and calling convention,
+        // but replace its hardware-ramp argument with a true linear D3D9
+        // identity curve. The original game curve is already stored above and
+        // is applied exactly once by ApplyGammaPostProcess. Doing this at the
+        // wrapper boundary also covers helper devices / screenshot paths that
+        // do not pass through the tracked device's SetGammaRamp vtable hook.
+        push eax
+        mov eax, offset kNeutralHardwareGammaRamp
+        mov dword ptr [esp + 0Ch], eax
+        pop eax
         jmp dword ptr [g_originalGammaSetter]
     }
 }
@@ -1455,6 +1753,7 @@ inline void GammaRampSetterHook() {}
 
 inline bool InstallOrMaintainGammaSetterHook()
 {
+    GammaRenderGuard renderGuard;
 #if !defined(_M_IX86)
     return false;
 #else
@@ -1670,6 +1969,13 @@ inline bool UpdateRampTexture(unsigned long long revision, const GameGammaRamp& 
     if (FAILED(g_rampTexture->LockRect(0, &locked, nullptr, D3DLOCK_DISCARD)))
         return false;
 
+    constexpr LONG kRampRowBytes = 256 * static_cast<LONG>(sizeof(DWORD));
+    if (!locked.pBits || locked.Pitch < kRampRowBytes)
+    {
+        g_rampTexture->UnlockRect(0);
+        return false;
+    }
+
     const bool byteTimes255 = UsesByteTimes255Encoding(ramp);
     auto* row = static_cast<DWORD*>(locked.pBits);
     for (unsigned int i = 0; i < 256; ++i)
@@ -1715,6 +2021,8 @@ inline bool EnsureFrameTexture(IDirect3DDevice9* device, const D3DSURFACE_DESC& 
 
 inline void ApplyGammaPostProcess(IDirect3DDevice9* device, IDirect3DSwapChain9* presentingSwapChain = nullptr)
 {
+    if (g_gammaResetInProgress.load(std::memory_order_acquire))
+        return;
     if (!g_enabled.load(std::memory_order_acquire))
     {
         return;
@@ -1729,7 +2037,8 @@ inline void ApplyGammaPostProcess(IDirect3DDevice9* device, IDirect3DSwapChain9*
     }
 
     // Bake the captured curve into the backbuffer in every presentation mode.
-    // Neutralize the hardware LUT first so fullscreen output is not gamma-corrected twice.
+    // Keep the hardware LUT neutral so screenshots and display output cannot
+    // receive the same game gamma curve a second time.
     EnsureHardwareGammaNeutralized(device);
 
     GameGammaRamp ramp{};
@@ -1917,16 +2226,19 @@ inline void ApplyGammaPostProcess(IDirect3DDevice9* device, IDirect3DSwapChain9*
     if (oldRenderTarget) oldRenderTarget->Release();
     if (oldDepthSurface) oldDepthSurface->Release();
     backBuffer->Release();
+
 }
 
 inline HRESULT STDMETHODCALLTYPE HookPresent(IDirect3DDevice9* device, const RECT* sourceRect,
     const RECT* destinationRect, HWND destinationWindow, const RGNDATA* dirtyRegion)
 {
+    GammaRenderGuard renderGuard;
     const bool ownsPresentGuard = !g_insideGammaPresent;
     if (ownsPresentGuard)
     {
         g_insideGammaPresent = true;
-        ApplyGammaPostProcess(device);
+        if (!g_gammaResetInProgress.load(std::memory_order_acquire))
+            ApplyGammaPostProcess(device);
     }
     const HRESULT hr = g_originalPresent
         ? g_originalPresent(device, sourceRect, destinationRect, destinationWindow, dirtyRegion)
@@ -1940,6 +2252,7 @@ inline HRESULT STDMETHODCALLTYPE HookSwapChainPresent(IDirect3DSwapChain9* swapC
     const RECT* sourceRect, const RECT* destinationRect, HWND destinationWindow,
     const RGNDATA* dirtyRegion, DWORD flags)
 {
+    GammaRenderGuard renderGuard;
     SwapChainPresentFn original = nullptr;
     bool tracked = false;
     if (swapChain == g_defaultSwapChain)
@@ -1967,7 +2280,8 @@ inline HRESULT STDMETHODCALLTYPE HookSwapChainPresent(IDirect3DSwapChain9* swapC
     if (tracked && g_device && ownsPresentGuard)
     {
         g_insideGammaPresent = true;
-        ApplyGammaPostProcess(g_device, swapChain);
+        if (!g_gammaResetInProgress.load(std::memory_order_acquire))
+            ApplyGammaPostProcess(g_device, swapChain);
     }
     const HRESULT hr = original
         ? original(swapChain, sourceRect, destinationRect, destinationWindow, dirtyRegion, flags)
@@ -1979,8 +2293,12 @@ inline HRESULT STDMETHODCALLTYPE HookSwapChainPresent(IDirect3DSwapChain9* swapC
 
 inline void MaintainGammaRamp()
 {
+    GammaRenderGuard renderGuard;
     if (g_enabled.load(std::memory_order_acquire))
     {
+        if (!g_screenshotWriterHookInstalled.load(std::memory_order_acquire))
+            InstallScreenshotGammaLutBypassHook();
+
         // Recover when ModLoader loads CrashPatch late or replaces the
         // executable's LoadLibraryA import after our initial DllMain hook.
         MaintainLoaderCaptureHooks();
@@ -2018,6 +2336,7 @@ inline void RestoreHardwareGammaRampForUnload()
 
 inline void Shutdown()
 {
+    RestoreScreenshotGammaLutBypassHook();
     RestoreHardwareGammaRampForUnload();
     g_enabled.store(false, std::memory_order_release);
     RestoreFactoryCreateDeviceSlotHook();
